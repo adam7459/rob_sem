@@ -5,7 +5,7 @@ from so3 import SO3
 import numpy as np
 import cv2
 
-from ctu_crs import CRS93 # or CRS97
+from ctu_crs import CRS93
 
 def get_pose(robot):
     q = robot.get_q()
@@ -32,6 +32,9 @@ q = robot.get_q()  # get current joint configuration
 robot.move_to_q(q + [0.0, 0.0, -np.pi/4, 0.0, -np.pi/4, 0.0])  # move robot all values in radians
 robot.wait_for_motion_stop() # wait until the robot stops
 
+
+
+print("Expected camera name:", robot._camera_name)
 im = robot.grab_image()
 cv2.imwrite("takenimage.png",im)
 
