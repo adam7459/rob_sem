@@ -2,6 +2,7 @@ import argparse
 from se3 import SE3
 from so3 import SO3
 
+from time import sleep, perf_counter
 import numpy as np
 import cv2
 
@@ -11,6 +12,27 @@ from typing import List
 from ctu_crs import CRS93
 
 import json
+
+
+TRAJECTORY_DURATION = 10.0  # seconds
+TIME_STEP = 0.1             # seconds
+ANGULAR_VELOCITY = 0.457
+
+# 6 * np.pi / 41.25
+# 3 revolutions took 41.25 s
+
+rod_points_C = np.array([
+    [0, 0, 0],
+    [0, 0, 50],
+    [0, 50, 100],
+    [50, 50, 150],
+    [50, 50, 200],
+], dtype=float)
+
+rod_points_A = np.array([
+    [0, 0, 0],
+    [0, 0, 200]
+], dtype=float)
 
 def capture_calibration_sample(robot, index, positions):
     # Capture image
@@ -133,14 +155,14 @@ def find_translation_q_with_ik(robot, translation: ArrayLike, absolute=False, ch
 
     q_current = robot.get_q()
 
-    def angular_distance(q1, q2):
-        diff = q1 - q2
-        diff = (diff + np.pi) % (2 * np.pi) - np.pi
-        return np.linalg.norm(diff)
-
     q = min(valid_solutions, key=lambda q: angular_distance(q, q_current))
 
     return q
+
+def angular_distance(q1, q2):
+    diff = q1 - q2
+    diff = (diff + np.pi) % (2 * np.pi) - np.pi
+    return np.linalg.norm(diff)
 
 def move_robot(robot, translation: ArrayLike | None = None,  absolute=False, change_z=True, wait_for_stop=True):
     if translation != None:
@@ -210,6 +232,115 @@ def find_rod_base(robot):
         thickness=2
     )"""
 
+def circle_from_3_points(points):
+    p1 = np.asarray(points[0])
+    p2 = np.asarray(points[1])
+    p3 = np.asarray(points[2])
+
+    A = 2 * np.array([
+        [p2[0] - p1[0], p2[1] - p1[1]],
+        [p3[0] - p1[0], p3[1] - p1[1]]
+    ])
+
+    b = np.array([
+        np.dot(p2, p2) - np.dot(p1, p1),
+        np.dot(p3, p3) - np.dot(p1, p1)
+    ])
+
+    if abs(np.linalg.det(A)) < 1e-10:
+        raise ValueError("The three points are collinear or too close to collinear.")
+
+    center = np.linalg.solve(A, b)
+    radius = np.linalg.norm(center - p1)
+
+    # Determine the direction from the order of the measured points
+    v1 = p2 - p1
+    v2 = p3 - p2
+    cross = v1[0] * v2[1] - v1[1] * v2[0]
+
+    if cross > 0:
+        direction = "CCW"
+    elif cross < 0:
+        direction = "CW"
+    else:
+        direction = "Collinear"
+
+    return center, radius, direction
+
+def apply_homography(point, H, z_scale=0.001):
+    p = H @ np.array([point[0], point[1], 1.0])
+
+    p = p / p[2]
+
+    return np.array([
+        p[0],
+        p[1],
+        point[2] * z_scale
+    ])
+
+def get_current_angle(start_angle, start_time, direction, omega=ANGULAR_VELOCITY):
+    elapsed_time = perf_counter() - start_time
+
+    omega_signed = omega if direction == "CCW" else -omega
+
+    angle = start_angle + omega_signed * elapsed_time
+
+    return angle
+
+def obstacle_parametrised(s):
+    rod_points = rod_points_A
+    s = np.clip(s, 0.0, 1.0)
+
+    n_segments = len(rod_points) - 1
+
+    segment = min(int(s * n_segments), n_segments - 1)
+    local_t = s * n_segments - segment
+
+    return (
+        rod_points[segment]
+        + local_t * (rod_points[segment + 1] - rod_points[segment])
+    )
+
+def get_circle_target(center, radius, z, angle):
+    x = center[0] + radius * np.cos(angle)
+    y = center[1] + radius * np.sin(angle)
+    return np.array([x, y, z])
+
+def get_rotated_rod_point(s, t, center, initial_angle,
+                          radius, direction, omega):
+
+    # Point along the rod in its local coordinates [mm]
+    point_local = obstacle_parametrised(s) * 0.001
+
+    # Rotation angle of the table
+    angle = get_current_angle(
+        initial_angle, t, omega, direction
+    )
+
+    base_rotated = np.array([
+        center[0] + radius * np.cos(angle),
+        center[1] + radius * np.sin(angle),
+        0.0
+    ])
+
+    # Rotation matrix around the table's Z axis
+    R = np.array([
+        [np.cos(angle - initial_angle), -np.sin(angle - initial_angle), 0],
+        [np.sin(angle - initial_angle),  np.cos(angle - initial_angle), 0],
+        [0, 0, 1]
+    ])
+
+    # Rotate XY position around the table centre
+    point_xy = point_local[:2]
+    point_rotated = R[:2, :2] @ point_xy
+
+    return base_rotated + np.array([
+        point_rotated[0],
+        point_rotated[1],
+        point_local[2]
+    ])
+
+
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--skip-home", action="store_true")  # unit already homed: skip hard home
@@ -221,6 +352,13 @@ if args.skip_home:
     robot.soft_home()  # --skip-home skips the hard home only; still land in a known pose
 
 
+q = robot.get_q()
+target_q = q + np.array([
+    0.0, 0.0, -np.pi / 4,
+    0.0, -np.pi / 4, 0.0
+])
+#2.8 seconds on average
+
 T_flange_to_hoop = np.eye(4)
 
 # Example only: replace with your measured offset
@@ -230,32 +368,41 @@ H = np.load("H_camera_to_robot.npy")
 
 origin_x, origin_y = find_rod_base(robot)
 
-pixel = np.array([[[origin_x, origin_y]]], dtype=np.float32)
+points = []
+start_time = perf_counter()
 
-robot_xy = cv2.perspectiveTransform(pixel, H)[0, 0]
+for i in range(3):
+    point = find_rod_base(robot)
+    points.append(point)
+    sleep(4)
 
-print("Maze origin pixel:", origin_x, origin_y)
-print("Target robot XY:", robot_xy)
+points = np.asarray(points, dtype=np.float32)
+H = np.asarray(H, dtype=np.float32)
+# Transform pixel coordinates into robot-base XY coordinates
+points_robot = cv2.perspectiveTransform(
+    points.reshape(1, -1, 2),
+    H
+)[0]
+
+# Calculate circle in robot coordinates
+center, radius, direction = circle_from_3_points(points_robot)
+
+base_xy = points_robot[0]
+
+initial_angle = np.arctan2(
+    base_xy[1] - center[1],
+    base_xy[0] - center[0]
+)
+
+times = np.arange(0, TRAJECTORY_DURATION + TIME_STEP, TIME_STEP)
 
 
-q = robot.get_q()  # get current joint configuration
-robot.move_to_q(q + [0.0, 0.0, -np.pi/4, 0.0, -np.pi/4, 0.0])  # move robot all values in radians
-robot.wait_for_motion_stop() # wait until the robot stops
+print("Center [m]:", center)
+print("Radius [m]:", radius)
+print("Direction:", direction)
 
 
-#move_robot(robot, [0,0,-0.02])
-
-move_robot(robot, [robot_xy[0], robot_xy[1], 1], True, False)
-
-cv2.imwrite("takenimage.png",robot.grab_image())
-
-for i in range(0,10):
-    move_robot(robot, [0,0,-0.042])
-    #input(f"step {i}")
-for i in range(0,10):
-    move_robot(robot, [0,0,0.042])
-
-
+test_duration = 4 * np.pi / ANGULAR_VELOCITY
 
 print()
 
